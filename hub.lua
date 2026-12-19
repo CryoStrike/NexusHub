@@ -33,7 +33,7 @@ local Workspace = game:GetService("Workspace")
 local lp = Players.LocalPlayer
 
 local Hub = {}
-local HUB_BUILD = "5"
+local HUB_BUILD = "6"
 
 --------------------------------------------------------------- Settings
 local ACCENTS = {
@@ -219,6 +219,24 @@ local function getMM2Role(player)
 		return "Sheriff"
 	end
 	return "Innocent"
+end
+
+local function holderHasWeapon(holder)
+	if not holder then return false end
+	for _, n in ipairs({ "Knife", "Gun", "Revolver" }) do
+		if holder:FindFirstChild(n) then return true end
+	end
+	return false
+end
+
+-- MM2 only arms anyone when a round actually starts, so a weapon anywhere means a round is running.
+local function anyWeaponOut()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if holderHasWeapon(p.Character) or holderHasWeapon(p:FindFirstChild("Backpack")) then
+			return true
+		end
+	end
+	return false
 end
 
 local function clearEsp()
@@ -574,16 +592,19 @@ end
 
 ---------------------------------------------------------------- Auto Farm (float + noclip, coins)
 -- state.autoFarm is the switch (armed). farmHeld is whether the farm currently holds the character.
--- The switch stays on; the character is only held while a round is genuinely live and we are on
--- the map with coins in reach. In the lobby, while dead and while we are the murderer it lets go
--- (gravity, collisions and normal movement back) and picks itself up again next round.
--- The lobby is detected by distance to the nearest coin, not by coordinates: the lobby sits
--- thousands of studs from any map.
-local COIN_RANGE = 1200 -- studs
+-- The switch stays on; the character is only held while a round is genuinely live and coins are in
+-- reach. Between rounds, while dead and while we are the murderer it lets go (gravity, collisions
+-- and normal movement back) and picks itself up again next round.
+-- Round detection is the weapon check: MM2 only arms anyone once a round has started, and coins
+-- from the previous round linger in Workspace through the intermission, so coins alone cannot be
+-- trusted. Nothing teleports - the grab floats from wherever the character is.
+local COIN_RANGE = 12000  -- studs
+local STALL_TIMEOUT = 3   -- seconds without closing distance before a coin is dropped
 local normalGravity = Workspace.Gravity
 local currentPos = Vector3.new()
-local arrivedAt = nil
 local visited = {}
+local targetCoin, targetSince, targetBest, lastProgress = nil, 0, math.huge, 0
+local arrivedAt = nil
 
 local function getCoinPos(coin)
 	if coin:IsA("BasePart") then return coin.Position end
@@ -626,6 +647,11 @@ local function getNearestCoin()
 	return best, bestPos, bestDist
 end
 
+local function clearTarget()
+	targetCoin, targetSince, targetBest, lastProgress = nil, 0, math.huge, 0
+	arrivedAt = nil
+end
+
 -- take the character: float, no gravity
 local function holdFarm()
 	local _, root, hum = getParts()
@@ -633,7 +659,7 @@ local function holdFarm()
 	if hum then hum.PlatformStand = true end
 	Workspace.Gravity = 0
 	currentPos = root.Position
-	arrivedAt = nil
+	clearTarget()
 	farmHeld = true
 end
 
@@ -648,13 +674,13 @@ local function releaseFarm()
 	end
 	if not (state.noclipEnabled or state.flingEnabled or state.killAllEnabled) then restoreCollisions() end
 	farmHeld = false
-	arrivedAt = nil
+	clearTarget()
 	visited = {}
 end
 
 local function setAutoFarm(on)
 	state.autoFarm = on
-	arrivedAt = nil
+	clearTarget()
 	visited = {}
 	if farmHeld then releaseFarm() end
 	-- arming does not grab: farmStep takes the character once a round is live
@@ -671,42 +697,67 @@ local function farmStep(dt)
 		if farmHeld then releaseFarm() end
 		return
 	end
-	if getMM2Role(lp) == "Murderer" then
+	if not anyWeaponOut() then
 		if farmHeld then releaseFarm() end
 		return
 	end
 
 	local coin, pos, dist = getNearestCoin()
-	-- coins out of reach (lobby) or none spawned yet: let go but stay armed
-	if not coin or (dist and dist > COIN_RANGE) then
+	-- nothing to farm yet: let go but stay armed
+	if not coin then
+		if farmHeld then releaseFarm() end
+		return
+	end
+	if dist and dist > COIN_RANGE then
 		if farmHeld then releaseFarm() end
 		return
 	end
 
 	if not farmHeld then
-		-- round is live: take the character and snap onto the nearest coin
 		holdFarm()
-		local _, firstPos = getNearestCoin()
-		if firstPos then
-			currentPos = firstPos + Vector3.new(0, state.farmOffset, 0)
-			root.CFrame = CFrame.new(currentPos) * CFrame.Angles(math.rad(-90), 0, 0)
+		return
+	end
+
+	-- a different coin: restart the clock for it
+	if coin ~= targetCoin then
+		targetCoin, targetSince = coin, os.clock()
+		targetBest, lastProgress = dist or math.huge, os.clock()
+		arrivedAt = nil
+	end
+
+	-- latched on arrival: hold still, do not follow a coin that drifts upward on pickup
+	if arrivedAt then
+		touchCoin(coin, root)
+		if os.clock() - arrivedAt >= state.farmStay then
+			visited[coin] = os.clock()
+			clearTarget()
 		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.new(currentPos) * CFrame.Angles(math.rad(-90), 0, 0)
+		return
+	end
+
+	-- drop a coin we stop making progress on (rising, animated, or unreachable)
+	if dist and dist < targetBest - 1 then
+		targetBest = dist
+		lastProgress = os.clock()
+	end
+	local budget = math.max(5, (targetBest == math.huge and 0 or targetBest) / state.farmSpeed * 1.6 + 4)
+	if os.clock() - lastProgress > STALL_TIMEOUT or os.clock() - targetSince > budget then
+		visited[coin] = os.clock()
+		clearTarget()
 		return
 	end
 
 	local target = pos + Vector3.new(0, state.farmOffset, 0)
 	local d = (target - currentPos).Magnitude
 	if d > 1 then
-		arrivedAt = nil
 		currentPos = currentPos + (target - currentPos).Unit * math.min(state.farmSpeed * dt, d)
 	else
 		currentPos = target
+		arrivedAt = os.clock() -- latch: position stops updating from here
 		touchCoin(coin, root)
-		arrivedAt = arrivedAt or os.clock()
-		if os.clock() - arrivedAt >= state.farmStay then
-			visited[coin] = os.clock()
-			arrivedAt = nil
-		end
 	end
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
