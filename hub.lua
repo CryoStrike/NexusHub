@@ -33,7 +33,7 @@ local Workspace = game:GetService("Workspace")
 local lp = Players.LocalPlayer
 
 local Hub = {}
-local HUB_BUILD = "6"
+local HUB_BUILD = "7"
 
 --------------------------------------------------------------- Settings
 local ACCENTS = {
@@ -1194,61 +1194,80 @@ local CATEGORIES = {
 
 --==============================================================================
 --  WINDOW MOVE / RESIZE
---  The library's own grip and header drag are unreliable, so the window gets its
---  own handle and grip. Resizable is off in CreateWindow to avoid a second grip.
+--  The whole window drags except controls and the tab list. Resizable is off in
+--  CreateWindow so the library does not add a second grip.
 --==============================================================================
+
+-- True when the click landed on something that wants the input itself (buttons, tab list, sliders).
+local function underIsInteractive(main, pos)
+	for _, obj in ipairs(UserInputService:GetGuiObjectsAtPosition(pos.X, pos.Y)) do
+		if obj == main then return false end
+		if obj:IsA("GuiButton") or obj:IsA("ScrollingFrame") then return true end
+	end
+	return false
+end
+
 local function setupWindowControls(win)
 	local main = win._main
 	if not main then return end
 
-	local holder = main:FindFirstChild("PanelHolder")
-	local panel = holder and holder:FindFirstChild("Panel")
-	local header = panel and panel:FindFirstChild("Header")
+	local dragging, startPos, origin
+	connect(main.InputBegan, function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if underIsInteractive(main, input.Position) then return end
+		dragging, startPos, origin = true, input.Position, main.Position
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if not dragging then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		local d = input.Position - startPos
+		main.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X, origin.Y.Scale, origin.Y.Offset + d.Y)
+	end)
+	connect(UserInputService.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
 
-	if header then
-		local dragging, startPos, origin
-		connect(header.InputBegan, function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging, startPos, origin = true, input.Position, main.Position
-			end
-		end)
-		connect(UserInputService.InputChanged, function(input)
-			if not dragging then return end
-			if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
-			local d = input.Position - startPos
-			main.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X, origin.Y.Scale, origin.Y.Offset + d.Y)
-		end)
-		connect(UserInputService.InputEnded, function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				dragging = false
-			end
-		end)
-	end
-
+	-- resize grip, bottom-right: diagonal double arrow
 	local grip = Instance.new("TextButton")
 	grip.Name = "NexusResize"
 	grip.AnchorPoint = Vector2.new(1, 1)
 	grip.Position = UDim2.new(1, -4, 1, -4)
-	grip.Size = UDim2.fromOffset(26, 26)
+	grip.Size = UDim2.fromOffset(32, 32)
 	grip.BackgroundTransparency = 1
 	grip.Text = ""
 	grip.AutoButtonColor = false
 	grip.ZIndex = 50
 	grip.Parent = main
 
-	local dot = Instance.new("Frame")
-	dot.AnchorPoint = Vector2.new(1, 1)
-	dot.Position = UDim2.new(1, -4, 1, -4)
-	dot.Size = UDim2.fromOffset(10, 10)
-	dot.BackgroundColor3 = Color3.fromRGB(190, 200, 210)
-	dot.BorderSizePixel = 0
-	dot.ZIndex = 51
-	dot.Parent = grip
-	Instance.new("UICorner", dot).CornerRadius = UDim.new(0, 2)
+	local arrows = {}
+	local function arrow(glyph, x, y)
+		local l = Instance.new("TextLabel")
+		l.Position = UDim2.fromOffset(x, y)
+		l.Size = UDim2.fromOffset(14, 14)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.GothamBold
+		l.TextSize = 13
+		l.TextColor3 = Color3.fromRGB(190, 200, 210)
+		l.Text = glyph
+		l.ZIndex = 51
+		l.Parent = grip
+		table.insert(arrows, l)
+		return l
+	end
+	arrow("↙", 2, 16)
+	arrow("↗", 16, 2)
+
+	local function tint(color)
+		for _, a in ipairs(arrows) do a.TextColor3 = color end
+	end
 
 	local MIN_W, MIN_H = 600, 460
 	local resizing, startPos, startW, startH, startMainPos
 
+	connect(grip.MouseEnter, function() tint(ACCENTS[state.accentName]) end)
+	connect(grip.MouseLeave, function() if not resizing then tint(Color3.fromRGB(190, 200, 210)) end end)
 	connect(grip.InputBegan, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			resizing, startPos = true, input.Position
@@ -1273,6 +1292,7 @@ local function setupWindowControls(win)
 	connect(UserInputService.InputEnded, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			resizing = false
+			tint(Color3.fromRGB(190, 200, 210))
 		end
 	end)
 end
