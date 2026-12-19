@@ -33,7 +33,7 @@ local Workspace = game:GetService("Workspace")
 local lp = Players.LocalPlayer
 
 local Hub = {}
-local HUB_BUILD = "7"
+local HUB_BUILD = "8"
 
 --------------------------------------------------------------- Settings
 local ACCENTS = {
@@ -592,14 +592,19 @@ end
 
 ---------------------------------------------------------------- Auto Farm (float + noclip, coins)
 -- state.autoFarm is the switch (armed). farmHeld is whether the farm currently holds the character.
--- The switch stays on; the character is only held while a round is genuinely live and coins are in
--- reach. Between rounds, while dead and while we are the murderer it lets go (gravity, collisions
--- and normal movement back) and picks itself up again next round.
--- Round detection is the weapon check: MM2 only arms anyone once a round has started, and coins
--- from the previous round linger in Workspace through the intermission, so coins alone cannot be
--- trusted. Nothing teleports - the grab floats from wherever the character is.
+-- The switch stays on; the character is only held while a round is genuinely live, we are on the map
+-- and coins are in reach. In the lobby (intermission or after dying), while dead, and while we are
+-- the murderer it lets go (gravity, collisions and normal movement back) and picks itself up again
+-- next round.
+-- Round detection is the weapon check: MM2 only arms anyone once a round has started, and coins from
+-- the previous round linger in Workspace through the intermission, so coins alone cannot be trusted.
+-- The lobby is detected by distance to its anchor - a dead player respawns there with full health, so
+-- health alone cannot tell a spectator from a live player.
+-- Nothing teleports: the grab floats from wherever the character is.
 local COIN_RANGE = 12000  -- studs
 local STALL_TIMEOUT = 3   -- seconds without closing distance before a coin is dropped
+local LOBBY_POS = Vector3.new(-367.5, 30, 444.6) -- lobby anchor, also used by the lobby teleport
+local LOBBY_RADIUS = 500  -- studs around it that count as "in the lobby"
 local normalGravity = Workspace.Gravity
 local currentPos = Vector3.new()
 local visited = {}
@@ -694,6 +699,11 @@ local function farmStep(dt)
 
 	local _, root, hum = getParts()
 	if not root or not hum or hum.Health <= 0 then
+		if farmHeld then releaseFarm() end
+		return
+	end
+	-- dead players respawn in the lobby: stay off until the next round carries us out of it
+	if (root.Position - LOBBY_POS).Magnitude < LOBBY_RADIUS then
 		if farmHeld then releaseFarm() end
 		return
 	end
@@ -1060,7 +1070,7 @@ local function buildTeleport(tab)
 	tab:AddButton({
 		Name = tr("tp_lobby"),
 		Callback = function()
-			if jumpTo(Vector3.new(-367.5, 30, 444.6)) then
+			if jumpTo(LOBBY_POS) then
 				notify(tr("tp_title"), tr("tp_lobby_done"), "Success")
 			else
 				notify(tr("tp_title"), tr("tp_err"), "Error")
