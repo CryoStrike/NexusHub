@@ -33,7 +33,6 @@ local Workspace = game:GetService("Workspace")
 local lp = Players.LocalPlayer
 
 local Hub = {}
-local HUB_BUILD = "3"
 
 --------------------------------------------------------------- Settings
 local ACCENTS = {
@@ -103,7 +102,6 @@ local connections = {}
 local session = 0             -- bumped on every start; background loops stop when it changes
 local antiAfkConnection
 local espHighlights = {}
-local farmLive = false        -- the auto farm currently holds the character
 local originals = {}          -- game values to give back when the hub is unloaded
 local targetDropdowns = {}    -- every "Select Target" dropdown of the current window
 local refs = {}               -- UI elements that key presses keep in sync (walk, jump, fly, noclip, infjump)
@@ -260,7 +258,7 @@ local function restoreCollisions()
 end
 
 local function noclipStep()
-	if not (state.noclipEnabled or farmLive or state.flingEnabled or state.killAllEnabled) then return end
+	if not (state.noclipEnabled or state.autoFarm or state.flingEnabled or state.killAllEnabled) then return end
 	local char = lp.Character
 	if not char then return end
 	for _, part in ipairs(char:GetDescendants()) do
@@ -573,16 +571,10 @@ local function killAllStep()
 end
 
 ---------------------------------------------------------------- Auto Farm (float + noclip, coins)
--- state.autoFarm is the user's intent (armed). farmLive says whether we currently hold the character.
--- The farm only holds the character while a round is genuinely running and we are on the map:
--- during the intermission, while dead, while spectating from the lobby and while we are the
--- murderer the character is handed back (gravity, collisions, normal movement) instead.
 local normalGravity = Workspace.Gravity
 local currentPos = Vector3.new()
 local arrivedAt = nil
 local visited = {}
-local missingContainerSince = nil
-local pendingHoldAt = nil
 
 local function getCoinPos(coin)
 	if coin:IsA("BasePart") then return coin.Position end
@@ -625,137 +617,25 @@ local function getNearestCoin()
 	return best, bestPos, bestDist
 end
 
-local function getCoinContainer()
-	return Workspace:FindFirstChild("CoinContainer", true)
-end
-
-local function containerHasCoin()
-	local container = getCoinContainer()
-	if not container then return false end
-	for _, coin in ipairs(container:GetChildren()) do
-		if isCoinValid(coin) then return true end
-	end
-	return false
-end
-
--- MM2 only hands out the Knife / Gun when a round actually starts, so a weapon in anyone's
--- hands is the round signal. Coins cannot be used on their own: leftover coins from the last
--- round are still in Workspace during the intermission and the farm would drag you to them.
-local WEAPON_NAMES = { "Knife", "Gun", "Revolver" }
-
-local function holderHasWeapon(holder)
-	if not holder then return false end
-	for _, name in ipairs(WEAPON_NAMES) do
-		if holder:FindFirstChild(name) then return true end
-	end
-	return false
-end
-
-local function anyWeaponOut()
-	for _, p in ipairs(Players:GetPlayers()) do
-		if holderHasWeapon(p.Character) or holderHasWeapon(p:FindFirstChild("Backpack")) then
-			return true
-		end
-	end
-	return false
-end
-
--- Same anchor the lobby teleport uses. While you are inside this radius you are in the lobby,
--- whether that is the intermission or because you died and respawned as a spectator mid-round.
-local LOBBY_POS = Vector3.new(-108.3, 137.1, 8.5)
-local LOBBY_RADIUS = 90
-
-local function inLobby()
-	local _, root = getParts()
-	if not root then return false end
-	return (root.Position - LOBBY_POS).Magnitude < LOBBY_RADIUS
-end
-
--- A round is running when we are alive, on the map, not the murderer, somebody is armed and
--- coins exist. The 1.5 s grace keeps the character held through the gap between two coins.
-local function roundActive()
-	local _, root, hum = getParts()
-	if not root or not hum or hum.Health <= 0 or getMM2Role(lp) == "Murderer" then
-		missingContainerSince = nil
-		return false
-	end
-	-- dead players respawn in the lobby while the round continues: do not farm from there
-	if inLobby() then
-		missingContainerSince = nil
-		return false
-	end
-	if not anyWeaponOut() then
-		missingContainerSince = nil
-		return false
-	end
-	if containerHasCoin() then
-		missingContainerSince = nil
-		return true
-	end
-	missingContainerSince = missingContainerSince or os.clock()
-	return os.clock() - missingContainerSince < 1.5
-end
-
-local function holdFarm()
-	local _, root, hum = getParts()
-	if not root then return end
-	if hum then hum.PlatformStand = true end
-	Workspace.Gravity = 0
-	currentPos = root.Position
-	arrivedAt = nil
-	farmLive = true
-end
-
--- Give the character back: gravity, collisions and normal movement.
-local function releaseFarm()
-	local _, root, hum = getParts()
-	if hum then hum.PlatformStand = false end
-	Workspace.Gravity = normalGravity
-	if root then
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
-	if not (state.noclipEnabled or state.flingEnabled or state.killAllEnabled) then restoreCollisions() end
-	farmLive = false
-	arrivedAt = nil
-	pendingHoldAt = nil
-	visited = {}
-end
-
 local function setAutoFarm(on)
 	state.autoFarm = on
 	arrivedAt = nil
-	visited = {}
-	if not on or farmLive then releaseFarm() end
-	-- when arming, farmStep takes the character as soon as a round is live
+	local _, root, hum = getParts()
+	if hum then hum.PlatformStand = on end
+	Workspace.Gravity = on and 0 or normalGravity
+	if on and root then
+		currentPos = root.Position
+	elseif root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = CFrame.new(root.Position)
+	end
 end
 
 local function farmStep(dt)
-	if not state.autoFarm then
-		if farmLive then releaseFarm() end
-		return
-	end
-	if not roundActive() then
-		if farmLive then releaseFarm() end
-		return
-	end
-
-	local _, root = getParts()
-	if not root then return end
-
-	if not farmLive then
-		-- let the round-start teleport finish before grabbing the character
-		pendingHoldAt = pendingHoldAt or (os.clock() + 0.4)
-		if os.clock() < pendingHoldAt then return end
-		pendingHoldAt = nil
-		-- take the character and snap onto the nearest coin instead of gliding
-		-- all the way across the map from the spawn point
-		holdFarm()
-		local _, pos = getNearestCoin()
-		if pos then
-			currentPos = pos + Vector3.new(0, state.farmOffset, 0)
-			root.CFrame = CFrame.new(currentPos) * CFrame.Angles(math.rad(-90), 0, 0)
-		end
+	if not state.autoFarm then return end
+	local _, root, hum = getParts()
+	if not root or not hum or hum.Health <= 0 or getMM2Role(lp) == "Murderer" then
+		if hum and hum.PlatformStand then hum.PlatformStand = false end
 		return
 	end
 
@@ -787,7 +667,7 @@ setters.jump = function(on) state.jumpPowerActive = on applyCharacterStats() end
 setters.fly = function(on) toggleFly(on) end
 setters.noclip = function(on)
 	state.noclipEnabled = on
-	if not on and not (farmLive or state.flingEnabled or state.killAllEnabled) then restoreCollisions() end
+	if not on and not (state.autoFarm or state.flingEnabled or state.killAllEnabled) then restoreCollisions() end
 end
 setters.infjump = function(on) state.infJumpEnabled = on end
 
@@ -884,7 +764,6 @@ local function stopFeatures()
 	state.flingEnabled, state.killAllEnabled, state.aimbotEnabled, state.autoGrabGun = false, false, false, false
 	flingStep()
 	if state.autoFarm then setAutoFarm(false) end
-	if farmLive then releaseFarm() end
 	if state.flyEnabled then toggleFly(false) end
 	state.noclipEnabled, state.infJumpEnabled, state.espEnabled = false, false, false
 	restoreCollisions()
@@ -1196,11 +1075,11 @@ function Hub.Build(rebuilt)
 	Window = Nexus:CreateWindow({
 		Name = Config.Name,
 		Subtitle = Config.Subtitle,
-		Icon = Config.Icon, -- or "rbxassetid://<uploaded image id>"
+		Icon = Config.Icon, -- or "rbxassetid://<uploaded logo id>"
 		Accent = ACCENTS[state.accentName],
 		ToggleKey = state.toggleKey,
 		Size = UDim2.fromOffset(720, 580),
-		Footer = tr("footer", Nexus.Version .. "  |  hub r" .. HUB_BUILD),
+		Footer = tr("footer", Nexus.Version),
 		Resizable = true,
 		MinSize = Vector2.new(600, 460),
 	})
